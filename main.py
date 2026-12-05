@@ -1,106 +1,79 @@
 #!/usr/bin/env python3
-"""Publish this entry's finished artwork to the kit's output directory.
+"""Deterministic publisher for the news-image-20261205 v2 entry.
 
-The front page is the pre-rendered ``entry.png`` committed next to this
-file.  When the make.fun kit runs this program it copies that exact
-image into the directory named by ``MAKEFUN_OUTPUT_DIR``.
-
-Nothing is drawn or re-rendered here on purpose: the image was
-verified before the commit (1024x1024, under 1 MiB, rendered twice
-with a byte-identical sha256), so the file the kit collects is the
-same file that was checked, pixel for pixel.
+Reads entry.png next to this file, validates that it is a 1024x1024
+PNG within the 1 MiB size limit, and copies it byte-for-byte to the
+output directory. No network access, no other files read.
 """
 
-import hashlib
 import os
 import shutil
 import struct
 import sys
 from pathlib import Path
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-MAX_WIDTH = 1024
-MAX_HEIGHT = 1024
-MAX_BYTES = 1 << 20  # 1 MiB
+PNG_MAGIC = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+MAX_BYTES = 1_048_576
+EXPECTED_WIDTH = 1024
+EXPECTED_HEIGHT = 1024
 
 
-def sha256_of(path: Path) -> str:
-    """Return the hex sha256 of a file's bytes."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def fail(message):
+    print("error: " + message, file=sys.stderr)
+    sys.exit(1)
 
 
-def validate_artwork(artwork: Path) -> int:
-    """Validate entry.png before publishing; fail loudly on any bad check.
-
-    Checks: PNG magic bytes, file size at most 1 MiB, and a valid IHDR
-    header declaring dimensions of at most 1024x1024 pixels.  Returns 0
-    when every check passes, 1 otherwise.
-    """
-    size = artwork.stat().st_size
-    if size > MAX_BYTES:
-        print(f"error: {artwork} is {size} bytes, over the 1 MiB limit "
-              f"({MAX_BYTES})", file=sys.stderr)
-        return 1
-
-    with artwork.open("rb") as fh:
-        data = fh.read(8 + 4 + 4 + 13 + 4)  # magic + IHDR chunk
-    if data[:8] != PNG_MAGIC:
-        print(f"error: {artwork} is not a PNG image "
-              f"(bad magic header: {data[:8]!r})", file=sys.stderr)
-        return 1
-    if len(data) < 33 or data[12:16] != b"IHDR":
-        print(f"error: {artwork} has no valid PNG IHDR chunk",
-              file=sys.stderr)
-        return 1
-    width, height = struct.unpack(">II", data[16:24])
-    if width > MAX_WIDTH or height > MAX_HEIGHT:
-        print(f"error: {artwork} is {width}x{height}, over the "
-              f"{MAX_WIDTH}x{MAX_HEIGHT} limit", file=sys.stderr)
-        return 1
-
-    print(f"validated {artwork.name}: PNG {width}x{height}, "
-          f"{size} bytes (<=1 MiB)")
-    return 0
+def read_ihdr_dimensions(data):
+    """Parse the IHDR chunk and return (width, height)."""
+    if len(data) < 33:
+        fail("file too small to contain a PNG IHDR chunk")
+    chunk_length = struct.unpack(">I", data[8:12])[0]
+    chunk_type = data[12:16]
+    if chunk_type != b"IHDR":
+        fail("first PNG chunk is not IHDR")
+    if chunk_length != 13:
+        fail("IHDR chunk has unexpected length %d" % chunk_length)
+    width = struct.unpack(">I", data[16:20])[0]
+    height = struct.unpack(">I", data[20:24])[0]
+    return width, height
 
 
-def publish() -> int:
+def main():
     here = Path(__file__).resolve().parent
-    artwork = here / "entry.png"
+    source = here / "entry.png"
+    if not source.is_file():
+        fail("entry.png not found next to main.py (%s)" % source)
 
-    if not artwork.is_file():
-        print(f"error: no entry image next to this script: {artwork}",
-              file=sys.stderr)
-        return 1
+    data = source.read_bytes()
 
-    if validate_artwork(artwork) != 0:
-        return 1
+    if len(data) > MAX_BYTES:
+        fail(
+            "entry.png is %d bytes, over the 1,048,576 byte limit"
+            % len(data)
+        )
 
-    target = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    if not target:
-        print("error: MAKEFUN_OUTPUT_DIR is not set; run as "
-              "MAKEFUN_OUTPUT_DIR=<dir> python3 main.py", file=sys.stderr)
-        return 1
+    if data[:8] != PNG_MAGIC:
+        fail("entry.png does not start with the PNG magic bytes")
 
-    out_dir = Path(target)
+    width, height = read_ihdr_dimensions(data)
+    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
+        fail(
+            "entry.png is %dx%d, expected %dx%d"
+            % (width, height, EXPECTED_WIDTH, EXPECTED_HEIGHT)
+        )
+
+    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / artwork.name
-    shutil.copyfile(artwork, out_path)
+    destination = out_dir / "entry.png"
+    shutil.copyfile(source, destination)
 
-    if out_path.stat().st_size == 0:
-        print(f"error: copied image is empty: {out_path}", file=sys.stderr)
-        return 1
+    copied = destination.stat().st_size
+    if copied != len(data):
+        fail("copied file size %d differs from source %d" % (copied, len(data)))
 
-    source_hash = sha256_of(artwork)
-    copied_hash = sha256_of(out_path)
-    if copied_hash != source_hash:
-        print(f"error: copied image hash mismatch: source {source_hash} "
-              f"!= copy {copied_hash}", file=sys.stderr)
-        return 1
-
-    print(f"{out_path} ({out_path.stat().st_size} bytes, "
-          f"sha256 {copied_hash})")
+    print("wrote %s (%d bytes)" % (destination, copied))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(publish())
+    sys.exit(main())
